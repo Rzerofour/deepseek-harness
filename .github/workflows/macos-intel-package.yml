@@ -3,10 +3,17 @@
 #
 # 一次性前置：
 #   fork → Settings → Actions → Runners → "New self-hosted runner" → 选 macOS / x64，
-#   在这台 Intel Mac 的终端里跑它给出的 Download + Configure 两条命令（config.sh 时给个
-#   自定义标签更方便，例如 mac-x64-build，然后把下面 runs-on 换成该标签）。
+#   在这台 Intel Mac 的终端里跑它给出的 Download + Configure 两条命令。
 # 每次构建：
-#   保持 runner 目录里的 `./run.sh` 运行着，再在 Actions 里 workflow_dispatch 触发。
+#   在 runner 目录里 `./run.sh` 保持运行，再在 Actions 里 workflow_dispatch 触发。
+#
+# 网络说明（本版重点）：
+#   构建里原本有 3 处下载：
+#     1) Electron        ← github.com release 附件，国内基本连不上 → 换 npmmirror（ELECTRON_MIRROR）
+#     2) Python standalone ← github.com release 附件，连不上（本次真正失败点）→ 预取时走 ghproxy 镜像
+#     3) Node / wheels   ← nodejs.org / files.pythonhosted.org，可直连
+#   缓存布局是 <cache>/<sha256>，所以预取步直接把文件按 sha256 命名放到缓存里，
+#   prepare:runtime 命中缓存就不再联网 —— 全程不需要代理/梯子。
 
 name: Build macOS Intel x64 DMG (self-hosted)
 
@@ -45,13 +52,87 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # 预取 prepare:runtime 需要的固定资源，按 sha256 命名放进下载缓存。
+      # 这样即使 GitHub release 附件不可达，构建也不会卡在 fetch 上。
+      - name: Prefetch pinned runtime assets
+        run: |
+          set -euo pipefail
+
+          # 从 lock.json 生成 "sha256 \t url" 列表：node / python(含镜像回退) / wheels(两处列表并集)
+          node -e '
+          const fs = require("node:fs");
+          const lock = JSON.parse(fs.readFileSync("scripts/primary-runtime/lock.json", "utf8"));
+          const target = "mac-x64";
+          const t = lock.targets[target];
+          const rows = [];
+          const seen = new Set();
+          const push = (sha, url) => {
+            const key = sha + " " + url;
+            if (!sha || !url || seen.has(key)) return;
+            seen.add(key);
+            rows.push([sha, url]);
+          };
+
+          push(t.nodeSha256, `https://nodejs.org/dist/v${lock.nodeVersion}/node-v${lock.nodeVersion}-${t.nodeArchive}`);
+
+          const pythonName = `cpython-${lock.pythonVersion}+${lock.pythonRelease}-${t.pythonTarget}-install_only_stripped.tar.gz`;
+          const official = `https://github.com/astral-sh/python-build-standalone/releases/download/${lock.pythonRelease}/${encodeURIComponent(pythonName)}`;
+          // GitHub release 附件在国内不可达，优先走镜像代理
+          push(t.pythonSha256, `https://ghproxy.net/${official}`);
+          push(t.pythonSha256, `https://gh-proxy.com/${official}`);
+          push(t.pythonSha256, official);
+
+          for (const wheel of [...(t.wheels || []), ...(lock.wheels || [])]) push(wheel.sha256, wheel.url);
+
+          console.log(rows.map((r) => r.join("\t")).join("\n"));
+          ' > "$RUNNER_TEMP/assets.tsv"
+
+          DEST="apps/desktop/.desktop-build/downloads"
+          mkdir -p "$DEST"
+
+          FAILED=""
+          while IFS=$'\t' read -r sha url; do
+            [ -z "${sha:-}" ] && continue
+            if [ -f "$DEST/$sha" ]; then
+              echo "✓ 已缓存 ${sha:0:12}"
+              continue
+            fi
+            echo "↓ ${sha:0:12}  ←  $url"
+            ok=""
+            for attempt in 1 2; do
+              if curl -fsSL --max-time 900 --retry 2 --retry-delay 5 -o "$DEST/.part-$sha" "$url"; then
+                got=$(shasum -a 256 "$DEST/.part-$sha" | awk '{print $1}')
+                if [ "$got" = "$sha" ]; then
+                  mv "$DEST/.part-$sha" "$DEST/$sha"
+                  ok=1
+                  break
+                fi
+                echo "  ! hash 不匹配（got ${got:0:12}），换下一个源"
+                rm -f "$DEST/.part-$sha"
+                break
+              fi
+              rm -f "$DEST/.part-$sha"
+              sleep 5
+            done
+            [ -n "$ok" ] || FAILED="$FAILED\n  $url"
+          done < "$RUNNER_TEMP/assets.tsv"
+
+          echo "--- 缓存内容 ---"
+          ls -1 "$DEST"
+
+          if [ -n "$FAILED" ]; then
+            printf "::error::以下资源下载失败（所有源都试过）：$FAILED\n"
+            exit 1
+          fi
+          echo "✓ 全部资源已就位，构建可离线命中缓存"
+
       - name: Package unsigned Intel DMG
         env:
           DSH_DESKTOP_TARGET_PLATFORM: darwin
           DSH_DESKTOP_TARGET_ARCH: x64
           DSH_TELEMETRY_DISABLED: '1'
+          # Electron 走 npmmirror，不碰 github.com（已实测 hash 与官方一致）
           ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
-          NODE_USE_ENV_PROXY: '1'
         run: pnpm run package:desktop:mac:x64:unsigned
 
       - name: Locate built DMG
