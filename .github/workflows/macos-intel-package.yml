@@ -50,6 +50,8 @@ jobs:
           DSH_DESKTOP_TARGET_PLATFORM: darwin
           DSH_DESKTOP_TARGET_ARCH: x64
           DSH_TELEMETRY_DISABLED: '1'
+          ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+          NODE_USE_ENV_PROXY: '1'
         run: pnpm run package:desktop:mac:x64:unsigned
 
       - name: Locate built DMG
