@@ -1,7 +1,7 @@
 # .github/workflows/build-intel-x64.yml
 # 方案 B：你自己的 Intel Mac 当 self-hosted runner，原生编 x64（无 Rosetta、无冒烟超时、无需签名证书）。
-# 注意：文件名刻意用 build-intel-x64.yml，与上游自带的 macos-intel-package.yml 区分，
-#       这样以后 Sync fork 不会再因为同名文件冲突。
+# 文件名刻意用 build-intel-x64.yml，与上游自带的 macos-intel-package.yml 区分，
+# 这样以后 Sync fork 不会再因为同名文件冲突。
 #
 # 一次性前置：
 #   fork → Settings → Actions → Runners → "New self-hosted runner" → 选 macOS / x64，
@@ -9,13 +9,15 @@
 # 每次构建：
 #   在 runner 目录里 `./run.sh` 保持运行，再在 Actions 里 workflow_dispatch 触发。
 #
-# 网络说明（本版重点）：
-#   构建里原本有 3 处下载：
-#     1) Electron        ← github.com release 附件，国内基本连不上 → 换 npmmirror（ELECTRON_MIRROR）
-#     2) Python standalone ← github.com release 附件，连不上（本次真正失败点）→ 预取时走 ghproxy 镜像
-#     3) Node / wheels   ← nodejs.org / files.pythonhosted.org，可直连
-#   缓存布局是 <cache>/<sha256>，所以预取步直接把文件按 sha256 命名放到缓存里，
-#   prepare:runtime 命中缓存就不再联网 —— 全程不需要代理/梯子。
+# 网络策略（不需要代理/梯子）：
+#   构建需要的固定资源在 build 前预取到缓存（缓存布局就是 <cache>/<sha256>），逐个校验 SHA256：
+#     · Electron          → npmmirror（ELECTRON_MIRROR），官方 GitHub 附件在国内不可达
+#     · Node 运行时        → npmmirror，回退 nodejs.org
+#     · Python standalone  → gh-proxy.com，回退 ghproxy.net / 官方 GitHub
+#     · Python wheels      → 阿里云 PyPI 镜像，回退清华/腾讯 / 官方 PyPI
+#   预取并发 6 路（阿里云实测 ≈3 MB/s，而 PyPI 官方在这里只有 ≈13 KB/s）。
+#   另外维护一份持久缓存 ~/.cache/dsh-intel-prefetch：同一个文件只需成功下载一次，
+#   后续构建直接从本机缓存拷贝，不再受镜像可用性影响。
 
 name: Build macOS Intel x64 DMG (self-hosted)
 
@@ -54,79 +56,142 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # 预取 prepare:runtime 需要的固定资源，按 sha256 命名放进下载缓存。
-      # 这样即使 GitHub release 附件不可达，构建也不会卡在 fetch 上。
-      - name: Prefetch pinned runtime assets
+      # 预取清单：每行一个资源，TAB 分隔，第一列 sha256，其余为按优先级排列的镜像 URL。
+      - name: Build prefetch manifest
         run: |
           set -euo pipefail
-
-          # 从 lock.json 生成 "sha256 \t url" 列表：node / python(含镜像回退) / wheels(两处列表并集)
           node -e '
           const fs = require("node:fs");
           const lock = JSON.parse(fs.readFileSync("scripts/primary-runtime/lock.json", "utf8"));
-          const target = "mac-x64";
-          const t = lock.targets[target];
+          const t = lock.targets["mac-x64"];
           const rows = [];
-          const seen = new Set();
-          const push = (sha, url) => {
-            const key = sha + " " + url;
-            if (!sha || !url || seen.has(key)) return;
-            seen.add(key);
-            rows.push([sha, url]);
-          };
 
-          push(t.nodeSha256, `https://nodejs.org/dist/v${lock.nodeVersion}/node-v${lock.nodeVersion}-${t.nodeArchive}`);
+          // Node 运行时：npmmirror 优先
+          const nodeFile = `node-v${lock.nodeVersion}-${t.nodeArchive}`;
+          rows.push([t.nodeSha256,
+            `https://npmmirror.com/mirrors/node/v${lock.nodeVersion}/${nodeFile}`,
+            `https://nodejs.org/dist/v${lock.nodeVersion}/${nodeFile}`,
+          ]);
 
+          // Python standalone：GitHub release 附件在国内直连不可达。
+          // 实测可用性：gh-proxy.com ✅ / ghproxy.net 时好时坏 / 其余多数 403 或不通。
           const pythonName = `cpython-${lock.pythonVersion}+${lock.pythonRelease}-${t.pythonTarget}-install_only_stripped.tar.gz`;
-          const official = `https://github.com/astral-sh/python-build-standalone/releases/download/${lock.pythonRelease}/${encodeURIComponent(pythonName)}`;
-          // GitHub release 附件在国内不可达，优先走镜像代理
-          push(t.pythonSha256, `https://ghproxy.net/${official}`);
-          push(t.pythonSha256, `https://gh-proxy.com/${official}`);
-          push(t.pythonSha256, official);
+          const pythonOfficial = `https://github.com/astral-sh/python-build-standalone/releases/download/${lock.pythonRelease}/${encodeURIComponent(pythonName)}`;
+          rows.push([t.pythonSha256,
+            `https://gh-proxy.com/${pythonOfficial}`,
+            `https://ghproxy.net/${pythonOfficial}`,
+            pythonOfficial,
+          ]);
 
-          for (const wheel of [...(t.wheels || []), ...(lock.wheels || [])]) push(wheel.sha256, wheel.url);
+          // wheels：国内 PyPI 镜像优先（路径与 pythonhosted 同构，字节相同、hash 可校验）
+          const seen = new Set();
+          for (const wheel of [...(t.wheels || []), ...(lock.wheels || [])]) {
+            if (seen.has(wheel.sha256)) continue;
+            seen.add(wheel.sha256);
+            const rest = wheel.url.replace(/^https:\/\/files\.pythonhosted\.org/, "");
+            rows.push([wheel.sha256,
+              `https://mirrors.aliyun.com/pypi${rest}`,
+              `https://pypi.tuna.tsinghua.edu.cn${rest}`,
+              `https://mirrors.cloud.tencent.com/pypi${rest}`,
+              wheel.url,
+            ]);
+          }
 
-          console.log(rows.map((r) => r.join("\t")).join("\n"));
-          ' > "$RUNNER_TEMP/assets.tsv"
+          fs.writeFileSync(process.env.RUNNER_TEMP + "/assets.tsv", rows.map((r) => r.join("\t")).join("\n") + "\n");
+          console.log(`清单: ${rows.length} 个资源`);
+          '
 
-          DEST="apps/desktop/.desktop-build/downloads"
-          mkdir -p "$DEST"
+      # 单个资源：先查两份缓存（本次缓存、持久缓存），再按镜像顺序下载，任一源 hash 匹配即成功。
+      # 注意：macOS 的 BSD xargs 用 -I 时，输入行超过 255 字节会被截断/报错，
+      # 而 wheel 那几行有 700 字节左右，所以这里改为「一行一文件」传参。
+      - name: Prepare fetch worker
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/fetch-one.sh" <<'SH'
+          #!/bin/bash
+          set -u
+          DEST="$1"
+          CACHE="$2"
+          ITEM_FILE="$3"
+          LINE=$(cat "$ITEM_FILE")
+          IFS=$'\t' read -r -a F <<< "$LINE"
+          sha="${F[0]}"
+          [ -z "$sha" ] && exit 0
 
-          FAILED=""
-          while IFS=$'\t' read -r sha url; do
-            [ -z "${sha:-}" ] && continue
-            if [ -f "$DEST/$sha" ]; then
-              echo "✓ 已缓存 ${sha:0:12}"
-              continue
-            fi
-            echo "↓ ${sha:0:12}  ←  $url"
-            ok=""
-            for attempt in 1 2; do
-              if curl -fsSL --max-time 900 --retry 2 --retry-delay 5 -o "$DEST/.part-$sha" "$url"; then
-                got=$(shasum -a 256 "$DEST/.part-$sha" | awk '{print $1}')
-                if [ "$got" = "$sha" ]; then
-                  mv "$DEST/.part-$sha" "$DEST/$sha"
-                  ok=1
-                  break
-                fi
-                echo "  ! hash 不匹配（got ${got:0:12}），换下一个源"
-                rm -f "$DEST/.part-$sha"
-                break
+          target="$DEST/$sha"
+
+          # 1) 本次构建缓存里已有
+          if [ -f "$target" ]; then
+            echo "✓ 已就位 ${sha:0:12}"
+            exit 0
+          fi
+
+          # 2) 本机持久缓存里已有 → 直接拷贝，不联网
+          if [ -f "$CACHE/$sha" ]; then
+            cp "$CACHE/$sha" "$target"
+            echo "✓ 本机缓存 ${sha:0:12}"
+            exit 0
+          fi
+
+          # 3) 按镜像顺序下载
+          tmp="$DEST/.part-$sha"
+          for ((i = 1; i < ${#F[@]}; i++)); do
+            url="${F[$i]}"
+            [ -z "$url" ] && continue
+            rm -f "$tmp"
+            if curl -fsSL --connect-timeout 20 --max-time 900 --retry 2 --retry-delay 3 -o "$tmp" "$url"; then
+              got=$(shasum -a 256 "$tmp" | awk '{print $1}')
+              if [ "$got" = "$sha" ]; then
+                mv "$tmp" "$target"
+                cp "$target" "$CACHE/$sha" 2>/dev/null || true
+                echo "✓ 下载 ${sha:0:12}  ←  ${url}"
+                exit 0
               fi
-              rm -f "$DEST/.part-$sha"
-              sleep 5
-            done
-            [ -n "$ok" ] || FAILED="$FAILED\n  $url"
+              echo "! ${sha:0:12} hash 不符（${got:0:12}），换源：$url"
+            else
+              echo "! ${sha:0:12} 下载失败，换源：$url"
+            fi
+            rm -f "$tmp"
+          done
+
+          echo "::error::资源下载失败（所有源都试过）：$LINE"
+          exit 1
+          SH
+          chmod +x "$RUNNER_TEMP/fetch-one.sh"
+
+      - name: Prefetch pinned runtime assets
+        run: |
+          set -uo pipefail
+          DEST="apps/desktop/.desktop-build/downloads"
+          CACHE="$HOME/.cache/dsh-intel-prefetch"
+          ITEMS="$RUNNER_TEMP/items"
+          mkdir -p "$DEST" "$CACHE"
+          rm -rf "$ITEMS"
+          mkdir -p "$ITEMS"
+
+          # 一行一文件，规避 BSD xargs -I 的 255 字节行上限
+          n=0
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            n=$((n + 1))
+            printf '%s\n' "$line" > "$ITEMS/$(printf '%04d' "$n")"
           done < "$RUNNER_TEMP/assets.tsv"
 
-          echo "--- 缓存内容 ---"
-          ls -1 "$DEST"
+          echo "persistent cache: ${CACHE} (have $(ls -1A "$CACHE" 2>/dev/null | wc -l | tr -d ' ') files)"
+          echo "pending resources: ${n}"
 
-          if [ -n "$FAILED" ]; then
-            printf "::error::以下资源下载失败（所有源都试过）：$FAILED\n"
+          FAILED=0
+          # shellcheck disable=SC2012
+          ls -1 "$ITEMS" | xargs -P 6 -I@ "$RUNNER_TEMP/fetch-one.sh" "$DEST" "$CACHE" "$ITEMS/@" || FAILED=1
+
+          echo "--- downloads ( $(ls -1A "$DEST" | wc -l | tr -d ' ') files ) ---"
+          ls -lh "$DEST"
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::some runtime assets failed to download; all mirrors were tried, see log above"
             exit 1
           fi
-          echo "✓ 全部资源已就位，构建可离线命中缓存"
+          echo "all runtime assets ready; the packaging step can run offline"
 
       - name: Package unsigned Intel DMG
         env:
