@@ -1,0 +1,157 @@
+# .github/workflows/build-intel-x64.yml
+# 方案 B：你自己的 Intel Mac 当 self-hosted runner，原生编 x64（无 Rosetta、无冒烟超时、无需签名证书）。
+# 注意：文件名刻意用 build-intel-x64.yml，与上游自带的 macos-intel-package.yml 区分，
+#       这样以后 Sync fork 不会再因为同名文件冲突。
+#
+# 一次性前置：
+#   fork → Settings → Actions → Runners → "New self-hosted runner" → 选 macOS / x64，
+#   在这台 Intel Mac 的终端里跑它给出的 Download + Configure 两条命令。
+# 每次构建：
+#   在 runner 目录里 `./run.sh` 保持运行，再在 Actions 里 workflow_dispatch 触发。
+#
+# 网络说明（本版重点）：
+#   构建里原本有 3 处下载：
+#     1) Electron        ← github.com release 附件，国内基本连不上 → 换 npmmirror（ELECTRON_MIRROR）
+#     2) Python standalone ← github.com release 附件，连不上（本次真正失败点）→ 预取时走 ghproxy 镜像
+#     3) Node / wheels   ← nodejs.org / files.pythonhosted.org，可直连
+#   缓存布局是 <cache>/<sha256>，所以预取步直接把文件按 sha256 命名放到缓存里，
+#   prepare:runtime 命中缓存就不再联网 —— 全程不需要代理/梯子。
+
+name: Build macOS Intel x64 DMG (self-hosted)
+
+on:
+  workflow_dispatch:
+  # 自托管 runner 需常开才适合定时；要每天自动打再取消注释，并把 run.sh 设为开机自启：
+  # schedule:
+  #   - cron: '0 2 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: self-hosted            # 有自定义标签就改成那个标签（更安全、更精准）
+    steps:
+      - name: Verify host is x64
+        run: |
+          set -e
+          uname -m
+          [ "$(uname -m)" = "x86_64" ] || { echo "::error::这台 runner 不是 x64（$(uname -m)），mac-x64 需要 Intel 机器"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '11.28.5'
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 预取 prepare:runtime 需要的固定资源，按 sha256 命名放进下载缓存。
+      # 这样即使 GitHub release 附件不可达，构建也不会卡在 fetch 上。
+      - name: Prefetch pinned runtime assets
+        run: |
+          set -euo pipefail
+
+          # 从 lock.json 生成 "sha256 \t url" 列表：node / python(含镜像回退) / wheels(两处列表并集)
+          node -e '
+          const fs = require("node:fs");
+          const lock = JSON.parse(fs.readFileSync("scripts/primary-runtime/lock.json", "utf8"));
+          const target = "mac-x64";
+          const t = lock.targets[target];
+          const rows = [];
+          const seen = new Set();
+          const push = (sha, url) => {
+            const key = sha + " " + url;
+            if (!sha || !url || seen.has(key)) return;
+            seen.add(key);
+            rows.push([sha, url]);
+          };
+
+          push(t.nodeSha256, `https://nodejs.org/dist/v${lock.nodeVersion}/node-v${lock.nodeVersion}-${t.nodeArchive}`);
+
+          const pythonName = `cpython-${lock.pythonVersion}+${lock.pythonRelease}-${t.pythonTarget}-install_only_stripped.tar.gz`;
+          const official = `https://github.com/astral-sh/python-build-standalone/releases/download/${lock.pythonRelease}/${encodeURIComponent(pythonName)}`;
+          // GitHub release 附件在国内不可达，优先走镜像代理
+          push(t.pythonSha256, `https://ghproxy.net/${official}`);
+          push(t.pythonSha256, `https://gh-proxy.com/${official}`);
+          push(t.pythonSha256, official);
+
+          for (const wheel of [...(t.wheels || []), ...(lock.wheels || [])]) push(wheel.sha256, wheel.url);
+
+          console.log(rows.map((r) => r.join("\t")).join("\n"));
+          ' > "$RUNNER_TEMP/assets.tsv"
+
+          DEST="apps/desktop/.desktop-build/downloads"
+          mkdir -p "$DEST"
+
+          FAILED=""
+          while IFS=$'\t' read -r sha url; do
+            [ -z "${sha:-}" ] && continue
+            if [ -f "$DEST/$sha" ]; then
+              echo "✓ 已缓存 ${sha:0:12}"
+              continue
+            fi
+            echo "↓ ${sha:0:12}  ←  $url"
+            ok=""
+            for attempt in 1 2; do
+              if curl -fsSL --max-time 900 --retry 2 --retry-delay 5 -o "$DEST/.part-$sha" "$url"; then
+                got=$(shasum -a 256 "$DEST/.part-$sha" | awk '{print $1}')
+                if [ "$got" = "$sha" ]; then
+                  mv "$DEST/.part-$sha" "$DEST/$sha"
+                  ok=1
+                  break
+                fi
+                echo "  ! hash 不匹配（got ${got:0:12}），换下一个源"
+                rm -f "$DEST/.part-$sha"
+                break
+              fi
+              rm -f "$DEST/.part-$sha"
+              sleep 5
+            done
+            [ -n "$ok" ] || FAILED="$FAILED\n  $url"
+          done < "$RUNNER_TEMP/assets.tsv"
+
+          echo "--- 缓存内容 ---"
+          ls -1 "$DEST"
+
+          if [ -n "$FAILED" ]; then
+            printf "::error::以下资源下载失败（所有源都试过）：$FAILED\n"
+            exit 1
+          fi
+          echo "✓ 全部资源已就位，构建可离线命中缓存"
+
+      - name: Package unsigned Intel DMG
+        env:
+          DSH_DESKTOP_TARGET_PLATFORM: darwin
+          DSH_DESKTOP_TARGET_ARCH: x64
+          DSH_TELEMETRY_DISABLED: '1'
+          # Electron 走 npmmirror，不碰 github.com（已实测 hash 与官方一致）
+          ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: Locate built DMG
+        id: dmg
+        run: |
+          DMG=$(find . -name '*.dmg' -not -path '*/node_modules/*' | head -1)
+          if [ -z "$DMG" ]; then
+            echo "::error::构建完成但没找到 dmg；打印兜底目录"
+            find apps/desktop -maxdepth 4 \( -name '*.dmg' -o -name '*.zip' \) 2>/dev/null | head -40
+            exit 1
+          fi
+          echo "path=$DMG" >> "$GITHUB_OUTPUT"
+          ls -lh "$DMG"
+
+      - name: Publish DMG to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: intel-x64-${{ github.run_number }}
+          name: DeepSeek Harness Intel x64 — build ${{ github.run_number }}
+          files: ${{ steps.dmg.outputs.path }}
