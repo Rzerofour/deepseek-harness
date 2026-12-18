@@ -54,6 +54,16 @@ jobs:
           node-version: '24'
 
       - name: Install dependencies
+        env:
+          # 依赖里有一个 SheetJS 官方 tarball（不是 npm 包的）：
+          #   packages/client/ui-sidebar-documentpreview → xlsx: https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz
+          # 国内直连该 CDN 正文被限到 ~0.1–13 KB/s，pnpm 的 60s 超时必然失败。
+          # 实测走本机代理 1s 下完且 sha512 与 pnpm-lock.yaml 一致，pnpm install 3.3s 成功。
+          # 1) Node 24 的 fetch 默认忽略 HTTPS_PROXY，必须开 NODE_USE_ENV_PROXY=1；
+          # 2) 如果你的代理端口不是 7890，改这两行。
+          NODE_USE_ENV_PROXY: '1'
+          HTTPS_PROXY: http://127.0.0.1:7890
+          HTTP_PROXY: http://127.0.0.1:7890
         run: pnpm install --frozen-lockfile
 
       # 预取清单：每行一个资源，TAB 分隔，第一列 sha256，其余为按优先级排列的镜像 URL。
