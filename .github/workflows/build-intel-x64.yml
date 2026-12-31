@@ -40,6 +40,19 @@ jobs:
           uname -m
           [ "$(uname -m)" = "x86_64" ] || { echo "::error::这台 runner 不是 x64（$(uname -m)），mac-x64 需要 Intel 机器"; exit 1; }
 
+      # checkout 的 git fetch 连 github.com 必须走代理（直连 75s 后失败）。
+      # 只给 github.com 配代理，不影响其它域名（npmmirror / 阿里云 等直连更快）。
+      - name: Route GitHub through local proxy
+        run: |
+          set -euo pipefail
+          PROXY="http://127.0.0.1:7890"
+          if ! nc -z -w 2 127.0.0.1 7890 2>/dev/null; then
+            echo "::error::本地代理 127.0.0.1:7890 没开；checkout 需要它才能连 github.com"
+            exit 1
+          fi
+          git config --global http.https://github.com.proxy "$PROXY"
+          echo "git 已配置 github.com 走 $PROXY"
+
       - name: Checkout
         uses: actions/checkout@v4
 
